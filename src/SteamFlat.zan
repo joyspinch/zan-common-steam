@@ -1,0 +1,244 @@
+using System;
+
+namespace Steam;
+
+// =====================================================================
+// Steamworks flat C API 手写绑定（运行期加载，零链接期依赖）。
+//
+// 依据：Steamworks SDK 公开头文件 steam_api.h / steam_api_flat.h /
+// steam_api_common.h / isteam*.h 中的函数签名（未下载 SDK，按公开文档与
+// 多年稳定的 flat 接口手写；拿到 SDK 后用 README「真机验证清单」逐条核对）。
+//
+// ABI 约定（Zan 委托 ↔ C，在 macOS arm64 上用 tests/abi_probe 实测）：
+//   bool  ↔ C/C++ bool（1 字节，返回值只看低 8 位）
+//   int   ↔ int32 / HSteamPipe / ESteamAPIInitResult / EResult
+//   uint  ↔ uint32 / AppId_t
+//   ulong ↔ uint64 / SteamAPICall_t
+//   float ↔ float（不是 double）
+//   string 参数 ↔ const char*（运行时转临时 UTF-8 + NUL）
+//   const char* 返回值一律声明为 nint，再 Marshal.PtrToStringUtf8 拷贝，
+//     避免运行时接管/释放 Steam 拥有的内存。
+//   出参（int32*/float*/bool*）用 NativeMemory 临时缓冲 + Marshal.ReadXxx。
+// 所有 Steamworks flat 函数在 Windows x64 上都是默认 x64 调用约定
+// （S_CALLTYPE = __cdecl，x64 下只有一种约定），无需特殊处理。
+// =====================================================================
+
+public delegate int SteamInitFlatFn(nint errMsg);          // ESteamAPIInitResult SteamAPI_InitFlat(SteamErrMsg*)
+public delegate bool SteamBoolFn();                        // bool SteamAPI_Init()  (SDK < 1.58)
+public delegate bool SteamBoolUIntFn(uint appId);          // bool SteamAPI_RestartAppIfNecessary(uint32)
+public delegate void SteamVoidFn();                        // void SteamAPI_Shutdown() / ManualDispatch_Init()
+public delegate int SteamIntFn();                          // HSteamPipe SteamAPI_GetHSteamPipe()
+public delegate void SteamVoidIntFn(int pipe);             // ManualDispatch_RunFrame / FreeLastCallback
+public delegate bool SteamNextCallbackFn(int pipe, nint msg);       // ManualDispatch_GetNextCallback(pipe, CallbackMsg_t*)
+public delegate bool SteamCallResultFn(int pipe, ulong hCall, nint buf, int cub, int expected, nint failed);
+public delegate nint SteamIfaceFn();                       // ISteamXxx* SteamAPI_SteamXxx_vNNN()
+
+public delegate bool SteamSelfBoolFn(nint self);
+public delegate bool SteamSelfStrFn(nint self, string name);
+public delegate bool SteamSelfStrPtrFn(nint self, string name, nint outp);
+public delegate bool SteamSelfStrIntFn(nint self, string name, int v);
+public delegate bool SteamSelfStrFloatFn(nint self, string name, float v);
+public delegate bool SteamSelfStrUUFn(nint self, string name, uint cur, uint max);
+public delegate bool SteamSelfFlagFn(nint self, bool flag);
+public delegate uint SteamSelfUIntFn(nint self);
+public delegate nint SteamSelfPtrFn(nint self);
+public delegate nint SteamSelfIdxPtrFn(nint self, uint index);
+public delegate void SteamSelfSetIntFn(nint self, int v);
+public delegate bool SteamFileWriteFn(nint self, string name, nint data, int len);
+public delegate int SteamFileReadFn(nint self, string name, nint data, int cap);
+public delegate int SteamSelfStrRetIntFn(nint self, string name);
+
+// 回调 ID 与结构体偏移（steam_api_common.h / isteam*.h 的 k_iCallback）。
+// 回调结构体在 Windows 上 #pragma pack(8)，其它平台 pack(4)
+// （VALVE_CALLBACK_PACK_LARGE / _SMALL）。下面只读取两种打包下偏移相同的字段，
+// 因此同一套偏移三平台通用；每个偏移旁写明推导。
+public class SteamCb {
+    // struct CallbackMsg_t { HSteamUser m_hSteamUser; int m_iCallback; uint8 *m_pubParam; int m_cubParam; }
+    //   0: int32 hSteamUser
+    //   4: int32 iCallback
+    //   8: uint8* pubParam   （pack4 时 8 已对齐到 4；pack8 时 8 对齐到 8 —— 相同）
+    //  16: int32 cubParam
+    //  sizeof = 20(pack4) / 24(pack8)；我们分配 32 字节缓冲兜底。
+    public const int MsgSize = 32;
+    public const int MsgOffCallback = 4;
+    public const int MsgOffParam = 8;
+    public const int MsgOffParamSize = 16;
+
+    // k_iSteamFriendsCallbacks(300) + 31
+    // struct GameOverlayActivated_t { uint8 m_bActive; bool m_bUserInitiated; AppId_t m_nAppID; uint32 m_dwOverlayPID; }
+    //   0: uint8 bActive  ← 只读这一字节（老 SDK 只有这一字段，向后兼容）
+    public const int GameOverlayActivated = 331;
+
+    // k_iSteamUtilsCallbacks(700) + 3
+    // struct SteamAPICallCompleted_t { SteamAPICall_t m_hAsyncCall; int m_iCallback; uint32 m_cubParam; }
+    //   0: uint64 hAsyncCall, 8: int32 iCallback, 12: uint32 cubParam（pack4/8 相同）
+    public const int SteamAPICallCompleted = 703;
+
+    // k_iSteamUtilsCallbacks(700) + 4   struct SteamShutdown_t {}
+    public const int SteamShutdown = 704;
+
+    // k_iSteamUserStatsCallbacks(1100) + 1
+    // struct UserStatsReceived_t { uint64 m_nGameID; EResult m_eResult; CSteamID m_steamIDUser; }
+    //   0: uint64 gameID（CGameID，低 24 位是 AppID）, 8: int32 eResult
+    //   steamIDUser 在 pack4 为 12、pack8 为 16 —— 不读取。
+    public const int UserStatsReceived = 1101;
+
+    // k_iSteamUserStatsCallbacks(1100) + 2
+    // struct UserStatsStored_t { uint64 m_nGameID; EResult m_eResult; }   0: gameID, 8: eResult
+    public const int UserStatsStored = 1102;
+
+    // k_iSteamUserStatsCallbacks(1100) + 3  UserAchievementStored_t（成就弹窗已显示），只计数。
+    public const int UserAchievementStored = 1103;
+
+    public const int EResultOK = 1;
+
+    // CGameID 的 AppID 部分（低 24 位）。
+    public static uint AppIdOfGameId(ulong gameId) {
+        return (uint)(gameId & 16777215UL);
+    }
+}
+
+// 已解析的 flat 函数表。任何一项为 0 表示该功能在当前库里缺失 → 对应功能降级。
+public class SteamFlat {
+    public nint lib;
+    public string libPath = "";
+
+    // steam_api.h
+    public nint fnRestartAppIfNecessary;
+    public nint fnInitFlat;        // SDK >= 1.58：ESteamAPIInitResult SteamAPI_InitFlat(SteamErrMsg*)
+    public nint fnInitLegacy;      // SDK <  1.58：bool SteamAPI_Init()
+    public nint fnShutdown;
+    public nint fnGetHSteamPipe;
+    public nint fnMdInit;
+    public nint fnMdRunFrame;
+    public nint fnMdGetNext;
+    public nint fnMdFree;
+    public nint fnMdCallResult;
+
+    // 接口访问器（已解析出的版本号记在 *Version 里，便于诊断）
+    public nint fnUserStats;
+    public string userStatsVersion = "";
+    public nint fnUtils;
+    public string utilsVersion = "";
+    public nint fnApps;
+    public nint fnRemote;
+    public string remoteVersion = "";
+    string picked = "";
+
+    // ISteamUserStats
+    public nint fnRequestCurrentStats;   // 仅 v011/v012；v013 起 SteamAPI_Init 自动请求
+    public nint fnSetAchievement;
+    public nint fnGetAchievement;
+    public nint fnClearAchievement;
+    public nint fnIndicateProgress;
+    public nint fnGetNumAchievements;
+    public nint fnGetAchievementName;
+    public nint fnGetStatInt;
+    public nint fnGetStatFloat;
+    public nint fnSetStatInt;
+    public nint fnSetStatFloat;
+    public nint fnStoreStats;
+    public nint fnResetAllStats;
+
+    // ISteamUtils / ISteamApps
+    public nint fnGetAppId;
+    public nint fnIsOverlayEnabled;
+    public nint fnIsOnDeck;
+    public nint fnSetNotifPos;
+    public nint fnGetGameLanguage;
+
+    // ISteamRemoteStorage
+    public nint fnCloudAccount;
+    public nint fnCloudApp;
+    public nint fnFileWrite;
+    public nint fnFileRead;
+    public nint fnFileExists;
+    public nint fnFileSize;
+    public nint fnFileDelete;
+
+    public static string DefaultLibraryName() {
+        #if WINDOWS
+        return "steam_api64.dll";
+        #elif MACOS
+        return "libsteam_api.dylib";
+        #else
+        return "libsteam_api.so";
+        #endif
+    }
+
+    // 取第一个存在的符号（用于接口版本回退，新版本放前面）。
+    nint First(string a, string b, string c) {
+        this.picked = "";
+        nint p = Interop.Symbol(this.lib, a);
+        if (p != 0) { this.picked = a; return p; }
+        if (b != "") { p = Interop.Symbol(this.lib, b); if (p != 0) { this.picked = b; return p; } }
+        if (c != "") { p = Interop.Symbol(this.lib, c); if (p != 0) { this.picked = c; return p; } }
+        return 0;
+    }
+
+    nint S(string name) { return Interop.Symbol(this.lib, name); }
+
+    // 解析全部符号。缺失项保持 0。
+    public void Resolve() {
+        this.fnRestartAppIfNecessary = this.S("SteamAPI_RestartAppIfNecessary");
+        this.fnInitFlat = this.S("SteamAPI_InitFlat");
+        this.fnInitLegacy = this.S("SteamAPI_Init");
+        this.fnShutdown = this.S("SteamAPI_Shutdown");
+        this.fnGetHSteamPipe = this.S("SteamAPI_GetHSteamPipe");
+        this.fnMdInit = this.S("SteamAPI_ManualDispatch_Init");
+        this.fnMdRunFrame = this.S("SteamAPI_ManualDispatch_RunFrame");
+        this.fnMdGetNext = this.S("SteamAPI_ManualDispatch_GetNextCallback");
+        this.fnMdFree = this.S("SteamAPI_ManualDispatch_FreeLastCallback");
+        this.fnMdCallResult = this.S("SteamAPI_ManualDispatch_GetAPICallResult");
+
+        // ISteamUserStats：v013（SDK 1.61+），v012（1.53–1.60），v011（更早）
+        this.fnUserStats = this.First("SteamAPI_SteamUserStats_v013", "SteamAPI_SteamUserStats_v012", "SteamAPI_SteamUserStats_v011");
+        this.userStatsVersion = this.picked;
+        // ISteamUtils v010 / v009；ISteamApps v008；ISteamRemoteStorage v016 / v014
+        this.fnUtils = this.First("SteamAPI_SteamUtils_v010", "SteamAPI_SteamUtils_v009", "");
+        this.utilsVersion = this.picked;
+        this.fnApps = this.First("SteamAPI_SteamApps_v008", "", "");
+        this.fnRemote = this.First("SteamAPI_SteamRemoteStorage_v016", "SteamAPI_SteamRemoteStorage_v014", "");
+        this.remoteVersion = this.picked;
+
+        this.fnRequestCurrentStats = this.S("SteamAPI_ISteamUserStats_RequestCurrentStats");
+        this.fnSetAchievement = this.S("SteamAPI_ISteamUserStats_SetAchievement");
+        this.fnGetAchievement = this.S("SteamAPI_ISteamUserStats_GetAchievement");
+        this.fnClearAchievement = this.S("SteamAPI_ISteamUserStats_ClearAchievement");
+        this.fnIndicateProgress = this.S("SteamAPI_ISteamUserStats_IndicateAchievementProgress");
+        this.fnGetNumAchievements = this.S("SteamAPI_ISteamUserStats_GetNumAchievements");
+        this.fnGetAchievementName = this.S("SteamAPI_ISteamUserStats_GetAchievementName");
+        this.fnGetStatInt = this.S("SteamAPI_ISteamUserStats_GetStatInt32");
+        this.fnGetStatFloat = this.S("SteamAPI_ISteamUserStats_GetStatFloat");
+        this.fnSetStatInt = this.S("SteamAPI_ISteamUserStats_SetStatInt32");
+        this.fnSetStatFloat = this.S("SteamAPI_ISteamUserStats_SetStatFloat");
+        this.fnStoreStats = this.S("SteamAPI_ISteamUserStats_StoreStats");
+        this.fnResetAllStats = this.S("SteamAPI_ISteamUserStats_ResetAllStats");
+
+        this.fnGetAppId = this.S("SteamAPI_ISteamUtils_GetAppID");
+        this.fnIsOverlayEnabled = this.S("SteamAPI_ISteamUtils_IsOverlayEnabled");
+        this.fnIsOnDeck = this.S("SteamAPI_ISteamUtils_IsSteamRunningOnSteamDeck");
+        this.fnSetNotifPos = this.S("SteamAPI_ISteamUtils_SetOverlayNotificationPosition");
+        this.fnGetGameLanguage = this.S("SteamAPI_ISteamApps_GetCurrentGameLanguage");
+
+        this.fnCloudAccount = this.S("SteamAPI_ISteamRemoteStorage_IsCloudEnabledForAccount");
+        this.fnCloudApp = this.S("SteamAPI_ISteamRemoteStorage_IsCloudEnabledForApp");
+        this.fnFileWrite = this.S("SteamAPI_ISteamRemoteStorage_FileWrite");
+        this.fnFileRead = this.S("SteamAPI_ISteamRemoteStorage_FileRead");
+        this.fnFileExists = this.S("SteamAPI_ISteamRemoteStorage_FileExists");
+        this.fnFileSize = this.S("SteamAPI_ISteamRemoteStorage_GetFileSize");
+        this.fnFileDelete = this.S("SteamAPI_ISteamRemoteStorage_FileDelete");
+    }
+
+    // ManualDispatch 一整套是否齐全（缺任何一个就不能安全泵回调）。
+    public bool HasManualDispatch() {
+        return this.fnGetHSteamPipe != 0 && this.fnMdInit != 0 && this.fnMdRunFrame != 0
+            && this.fnMdGetNext != 0 && this.fnMdFree != 0;
+    }
+
+    public nint Iface(nint accessor) {
+        if (accessor == 0) { return 0; }
+        SteamIfaceFn f = (SteamIfaceFn)accessor;
+        return f();
+    }
+}

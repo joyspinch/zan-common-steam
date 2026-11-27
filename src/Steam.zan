@@ -1,0 +1,552 @@
+using System;
+using System.Collections.Generic;
+
+namespace Steam;
+
+// =====================================================================
+// 游戏侧 Steam 门面。全部是静态方法，任何时候调用都安全：
+//   - 没有 steam_api 动态库 / Steam 客户端没开 / InitFlat 失败
+//     → Steam.Active == false，其余调用全部变成空操作并返回"未完成"。
+//   - 游戏照常运行（非 Steam 渠道、开发期都能跑）。
+//
+// 典型用法：
+//   Steam.Init(480u);                 // 启动时一次
+//   每帧：Steam.Pump();               // 派发回调、批量 StoreStats
+//   Steam.Unlock("ACH_WIN");          // 解锁成就
+//   Steam.SetStat("games_played", n); // 改统计（下一次 Unlock/StoreStats/Shutdown 时提交）
+//   if (Steam.OverlayActive) 暂停;
+//   退出前：Steam.Shutdown();
+//
+// 线程：所有调用必须在同一线程（主线程）——Steam API 本身不要求，但这里的
+// 状态没加锁。
+// =====================================================================
+public class Steam {
+    // ---- 状态 ----
+    static SteamFlat api = null;
+    static bool active = false;
+    static string status = "not initialized";
+    static uint appId = 0u;
+    static int pipe = 0;
+    static nint msgBuf = 0;
+    static nint scratch = 0;          // 16 字节出参缓冲
+    static nint userStats = 0;
+    static nint utils = 0;
+    static nint apps = 0;
+    static nint remote = 0;
+
+    static bool statsReceived = false;
+    static bool storeRequested = false;
+    static bool statsDirty = false;
+    static List<string> pendingAch = new List<string>();
+    static List<string> pendingStatName = new List<string>();
+    static List<int> pendingStatKind = new List<int>();   // 0=int 1=float
+    static List<int> pendingStatInt = new List<int>();
+    static List<float> pendingStatFloat = new List<float>();
+
+    static bool overlayActive = false;
+    static int overlayToggles = 0;
+    static bool quitRequested = false;
+    static bool restartRequested = false;
+    static int storedCount = 0;
+    static int lastStoreResult = 0;
+    static int achievementStoredCount = 0;
+
+    static List<string> log = new List<string>();
+
+    // ---- 可选配置（Init 前设置）----
+
+    // 指定动态库路径（测试或自定义布局）。为空时按默认搜索顺序（见 FindLibrary）。
+    // 也可用环境变量 ZAN_STEAM_LIB 覆盖。
+    public static string LibraryPath = "";
+    // 调试 API（ClearAchievement / ResetAllStats）开关；发行版保持 false。
+    public static bool DebugApi = false;
+    // 日志同时打印到控制台。
+    public static bool Verbose = false;
+    // Overlay 状态变化回调（在 Pump() 内触发）。true=打开，false=关闭。
+    public static Action<bool> OnOverlayChanged = null;
+
+    // ---- 只读状态 ----
+
+    // Steam 已成功初始化且可用。
+    public static bool Active { get { return Steam.active; } }
+    // 人读的状态/降级原因："active" / "library not found: ..." / "SteamAPI_InitFlat failed: ..."
+    public static string Status { get { return Steam.status; } }
+    // Steam Overlay 当前是否打开（打开时游戏应暂停）。
+    public static bool OverlayActive { get { return Steam.overlayActive; } }
+    // 自启动以来 Overlay 开/关切换次数（轮询用：和上次读到的值比较）。
+    public static int OverlayToggleCount { get { return Steam.overlayToggles; } }
+    // Steam 客户端要求退出（SteamShutdown_t，例如 Steam 正在关闭 / Deck 关机）。游戏应存档退出。
+    public static bool QuitRequested { get { return Steam.quitRequested; } }
+    // InitOrRestart 判定需要经 Steam 重新启动：游戏应立刻退出。
+    public static bool RestartRequested { get { return Steam.restartRequested; } }
+    // 当前用户的统计/成就是否已从 Steam 拉取完成（之前的 Unlock/SetStat 会排队）。
+    public static bool StatsReady { get { return Steam.statsReceived; } }
+    // 已收到的 UserStatsStored_t 次数与最近一次 EResult（1 = OK）。
+    public static int StoredCount { get { return Steam.storedCount; } }
+    public static int LastStoreResult { get { return Steam.lastStoreResult; } }
+    public static int PendingCount { get { return Steam.pendingAch.Count + Steam.pendingStatName.Count; } }
+    // 实际解析到的 ISteamUserStats 版本符号（诊断用）。
+    public static string UserStatsVersion { get { return Steam.api == null ? "" : Steam.api.userStatsVersion; } }
+    public static List<string> Log { get { return Steam.log; } }
+
+    internal static nint RemoteIface { get { return Steam.remote; } }
+    internal static SteamFlat Api { get { return Steam.api; } }
+    internal static nint Scratch { get { return Steam.scratch; } }
+
+    internal static void Note(string s) {
+        if (Steam.log.Count >= 256) { Steam.log.RemoveAt(0); }
+        Steam.log.Add(s);
+        if (Steam.Verbose) { Console.WriteLine("[steam] " + s); }
+    }
+
+    // ---- 生命周期 ----
+
+    // 初始化。返回 Steam.Active。失败不抛异常，只降级。
+    // 开发期：把 steam_appid.txt（内容为 AppID）放在可执行文件工作目录，
+    //         或由 Steam 启动（Steam 会设 SteamAppId 环境变量）。
+    public static bool Init(uint appId) {
+        return Steam.InitImpl(appId, false);
+    }
+
+    // 发行版推荐：先 SteamAPI_RestartAppIfNecessary。若返回 true（玩家没经 Steam 启动），
+    // 本函数返回 false 且 RestartRequested == true，游戏应立即退出（Steam 会重新拉起游戏）。
+    // 找不到 steam_api 库时（非 Steam 渠道）不会要求重启。
+    public static bool InitOrRestart(uint appId) {
+        return Steam.InitImpl(appId, true);
+    }
+
+    static bool InitImpl(uint id, bool restartCheck) {
+        if (Steam.active) { return true; }
+        Steam.appId = id;
+        SteamFlat f = Steam.LoadLibrary();
+        if (f == null) { return false; }
+        Steam.api = f;
+
+        if (restartCheck && f.fnRestartAppIfNecessary != 0) {
+            SteamBoolUIntFn r = (SteamBoolUIntFn)f.fnRestartAppIfNecessary;
+            if (r(id)) {
+                Steam.restartRequested = true;
+                Steam.status = "restart via Steam requested";
+                Steam.Note(Steam.status);
+                return false;
+            }
+        }
+
+        if (!f.HasManualDispatch()) {
+            Steam.status = "steam_api lacks ManualDispatch exports (SDK too old?)";
+            Steam.Note(Steam.status);
+            return false;
+        }
+
+        // SteamAPI_InitFlat（SDK >= 1.58）优先；否则旧的 bool SteamAPI_Init()。
+        if (f.fnInitFlat != 0) {
+            // typedef char SteamErrMsg[1024];
+            nint err = NativeMemory.Alloc(1024);
+            NativeMemory.Fill(err, 0, 1024);
+            SteamInitFlatFn init = (SteamInitFlatFn)f.fnInitFlat;
+            int rc = init(err);
+            string msg = Marshal.PtrToStringUtf8(err);
+            NativeMemory.Free(err);
+            if (rc != 0) {
+                // ESteamAPIInitResult: 1 FailedGeneric, 2 NoSteamClient, 3 VersionMismatch
+                Steam.status = "SteamAPI_InitFlat failed (" + rc.ToString() + "): " + msg;
+                Steam.Note(Steam.status);
+                return false;
+            }
+        } else if (f.fnInitLegacy != 0) {
+            SteamBoolFn init = (SteamBoolFn)f.fnInitLegacy;
+            if (!init()) {
+                Steam.status = "SteamAPI_Init returned false (Steam not running / no AppID)";
+                Steam.Note(Steam.status);
+                return false;
+            }
+        } else {
+            Steam.status = "steam_api has neither SteamAPI_InitFlat nor SteamAPI_Init";
+            Steam.Note(Steam.status);
+            return false;
+        }
+
+        // 必须在 SteamAPI_Init 之后、任何 ManualDispatch 调用之前。
+        SteamVoidFn md = (SteamVoidFn)f.fnMdInit;
+        md();
+        SteamIntFn gp = (SteamIntFn)f.fnGetHSteamPipe;
+        Steam.pipe = gp();
+        Steam.msgBuf = NativeMemory.Alloc(SteamCb.MsgSize);
+        Steam.scratch = NativeMemory.Alloc(16);
+
+        Steam.userStats = f.Iface(f.fnUserStats);
+        Steam.utils = f.Iface(f.fnUtils);
+        Steam.apps = f.Iface(f.fnApps);
+        Steam.remote = f.Iface(f.fnRemote);
+        Steam.active = true;
+        Steam.status = "active";
+        Steam.Note("init ok: appId=" + id.ToString() + " pipe=" + Steam.pipe.ToString() + " userStats=" + f.userStatsVersion
+            + (Steam.userStats == 0 ? "(missing)" : ""));
+
+        // v011/v012 需要手动请求当前用户统计；v013 起 SteamAPI_Init 自动请求。
+        if (Steam.userStats != 0 && f.userStatsVersion != "SteamAPI_SteamUserStats_v013" && f.fnRequestCurrentStats != 0) {
+            SteamSelfBoolFn req = (SteamSelfBoolFn)f.fnRequestCurrentStats;
+            req(Steam.userStats);
+        }
+        return true;
+    }
+
+    // 搜索顺序：Steam.LibraryPath → $ZAN_STEAM_LIB → 可执行文件同目录
+    // → (macOS) ../Frameworks → 裸文件名（交给系统加载器默认搜索）。
+    static SteamFlat LoadLibrary() {
+        List<string> cands = new List<string>();
+        if (Steam.LibraryPath != null && Steam.LibraryPath != "") {
+            cands.Add(Steam.LibraryPath);
+        } else {
+            string env = Interop.EnvVar("ZAN_STEAM_LIB");
+            if (env != null && env != "") { cands.Add(env); }
+            string name = SteamFlat.DefaultLibraryName();
+            string dir = Steam.ExeDir();
+            if (dir != "") {
+                cands.Add(dir + "/" + name);
+                #if MACOS
+                cands.Add(dir + "/../Frameworks/" + name);
+                #endif
+            }
+            cands.Add(name);
+        }
+        string tried = "";
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            nint h = Interop.Load(cands[i]);
+            if (h != 0) {
+                SteamFlat f = new SteamFlat();
+                f.lib = h;
+                f.libPath = cands[i];
+                f.Resolve();
+                Steam.Note("loaded " + cands[i]);
+                return f;
+            }
+            tried = tried + (tried == "" ? "" : ", ") + cands[i];
+        }
+        Steam.status = "steam_api library not found (tried " + tried + ")";
+        Steam.Note(Steam.status);
+        return null;
+    }
+
+    static string ExeDir() {
+        string p = Environment.ProcessPath;
+        if (p == null || p == "") { return ""; }
+        int cut = -1;
+        for (int i = p.Length - 1; i >= 0; i = i - 1) {
+            char c = p[i];
+            if (c == '/' || c == '\\') { cut = i; break; }
+        }
+        if (cut <= 0) { return ""; }
+        return p.Substring(0, cut);
+    }
+
+    // 每帧调用一次（主循环里，渲染前后都行）。
+    public static void Pump() {
+        if (!Steam.active) { return; }
+        SteamFlat f = Steam.api;
+        SteamVoidIntFn run = (SteamVoidIntFn)f.fnMdRunFrame;
+        run(Steam.pipe);
+        SteamNextCallbackFn next = (SteamNextCallbackFn)f.fnMdGetNext;
+        SteamVoidIntFn free = (SteamVoidIntFn)f.fnMdFree;
+        int guard = 0;
+        while (guard < 256 && next(Steam.pipe, Steam.msgBuf)) {
+            guard = guard + 1;
+            int id = Marshal.ReadInt32(Steam.msgBuf, SteamCb.MsgOffCallback);
+            nint p = Marshal.ReadIntPtr(Steam.msgBuf, SteamCb.MsgOffParam);
+            int size = Marshal.ReadInt32(Steam.msgBuf, SteamCb.MsgOffParamSize);
+            Steam.Dispatch(id, p, size);
+            // 回调参数内存属于 Steam，FreeLastCallback 后失效；Dispatch 内已拷贝所需字段。
+            free(Steam.pipe);
+        }
+        if (Steam.statsReceived && (Steam.storeRequested || Steam.pendingAch.Count > 0 || Steam.pendingStatName.Count > 0)) {
+            Steam.FlushPending();
+            if (Steam.storeRequested) { Steam.DoStore(); }
+        }
+    }
+
+    static void Dispatch(int id, nint p, int size) {
+        if (id == SteamCb.GameOverlayActivated && size >= 1) {
+            bool on = Marshal.ReadByte(p, 0) != 0;
+            if (on != Steam.overlayActive) {
+                Steam.overlayActive = on;
+                Steam.overlayToggles = Steam.overlayToggles + 1;
+                Steam.Note("overlay " + (on ? "on" : "off"));
+                if (Steam.OnOverlayChanged != null) { Steam.OnOverlayChanged(on); }
+            }
+        } else if (id == SteamCb.UserStatsReceived && size >= 12) {
+            ulong gid = (ulong)Marshal.ReadInt64(p, 0);
+            int er = Marshal.ReadInt32(p, 8);
+            if (SteamCb.AppIdOfGameId(gid) == Steam.appId || Steam.appId == 0u) {
+                // EResultFail(2) 也可能表示"该用户还没有任何统计"，仍视为已拉取，写入时以返回值为准。
+                Steam.statsReceived = true;
+                Steam.Note("stats received eResult=" + er.ToString());
+            }
+        } else if (id == SteamCb.UserStatsStored && size >= 12) {
+            Steam.storedCount = Steam.storedCount + 1;
+            Steam.lastStoreResult = Marshal.ReadInt32(p, 8);
+            Steam.Note("stats stored eResult=" + Steam.lastStoreResult.ToString());
+        } else if (id == SteamCb.UserAchievementStored) {
+            Steam.achievementStoredCount = Steam.achievementStoredCount + 1;
+        } else if (id == SteamCb.SteamShutdown) {
+            Steam.quitRequested = true;
+            Steam.Note("steam shutdown requested");
+        } else if (id == SteamCb.SteamAPICallCompleted && size >= 16) {
+            // 必须取走异步调用结果，否则 Steam 侧一直挂着。我们目前不发起 CallResult 型调用，
+            // 这里只做通用排空（结果丢弃）。
+            ulong h = (ulong)Marshal.ReadInt64(p, 0);
+            int cb = Marshal.ReadInt32(p, 8);
+            int cub = Marshal.ReadInt32(p, 12);
+            if (Steam.api.fnMdCallResult != 0 && cub > 0 && cub < 65536) {
+                nint buf = NativeMemory.Alloc(cub);
+                NativeMemory.Fill(Steam.scratch, 0, 16);
+                SteamCallResultFn fetch = (SteamCallResultFn)Steam.api.fnMdCallResult;
+                bool ok = fetch(Steam.pipe, h, buf, cub, cb, Steam.scratch);
+                Steam.Note("call result " + cb.ToString() + " ok=" + ok.ToString() + " failed=" + (Marshal.ReadByte(Steam.scratch, 0) != 0).ToString());
+                NativeMemory.Free(buf);
+            }
+        }
+    }
+
+    // 关闭：提交未存的统计，然后 SteamAPI_Shutdown。可重复调用。
+    public static void Shutdown() {
+        if (!Steam.active) { return; }
+        if (Steam.statsReceived) {
+            Steam.FlushPending();
+            if (Steam.statsDirty || Steam.storeRequested) { Steam.DoStore(); }
+        }
+        if (Steam.api.fnShutdown != 0) {
+            SteamVoidFn s = (SteamVoidFn)Steam.api.fnShutdown;
+            s();
+        }
+        Steam.active = false;
+        Steam.status = "shut down";
+        if (Steam.msgBuf != 0) { NativeMemory.Free(Steam.msgBuf); Steam.msgBuf = 0; }
+        if (Steam.scratch != 0) { NativeMemory.Free(Steam.scratch); Steam.scratch = 0; }
+        Steam.userStats = 0; Steam.utils = 0; Steam.apps = 0; Steam.remote = 0;
+        Steam.Note("shutdown");
+    }
+
+    // 测试用：回到未初始化状态（不卸载动态库）。
+    internal static void ResetForTests() {
+        Steam.Shutdown();
+        Steam.api = null;
+        Steam.status = "not initialized";
+        Steam.statsReceived = false; Steam.storeRequested = false; Steam.statsDirty = false;
+        Steam.pendingAch.Clear(); Steam.pendingStatName.Clear(); Steam.pendingStatKind.Clear();
+        Steam.pendingStatInt.Clear(); Steam.pendingStatFloat.Clear();
+        Steam.overlayActive = false; Steam.overlayToggles = 0; Steam.quitRequested = false;
+        Steam.restartRequested = false; Steam.storedCount = 0; Steam.lastStoreResult = 0;
+        Steam.log.Clear();
+        Steam.LibraryPath = "";
+        Steam.OnOverlayChanged = null;
+        Steam.DebugApi = false;
+    }
+
+    // ---- 成就 ----
+
+    // 解锁成就（Steam 后台的 API 名）。统计未拉取完时排队，拉取后自动补发。
+    // 返回：true = 已写入 Steam（弹窗会在下一次 Pump 的 StoreStats 后出现）或已排队；
+    //       false = Steam 未激活或该成就名在后台不存在。
+    public static bool Unlock(string apiName) {
+        if (!Steam.active || Steam.userStats == 0 || Steam.api.fnSetAchievement == 0) { return false; }
+        if (!Steam.statsReceived) {
+            if (!Steam.pendingAch.Contains(apiName)) { Steam.pendingAch.Add(apiName); }
+            return true;
+        }
+        SteamSelfStrFn setAch = (SteamSelfStrFn)Steam.api.fnSetAchievement;
+        if (setAch(Steam.userStats, apiName)) {
+            Steam.storeRequested = true;
+            return true;
+        }
+        Steam.Note("SetAchievement failed: " + apiName + " (not defined in Steamworks admin?)");
+        return false;
+    }
+
+    // 是否已解锁。Steam 未激活或未知时返回 false。
+    public static bool IsUnlocked(string apiName) {
+        if (!Steam.active || !Steam.statsReceived || Steam.userStats == 0 || Steam.api.fnGetAchievement == 0) { return false; }
+        Marshal.WriteByte(Steam.scratch, 0, (byte)0);
+        SteamSelfStrPtrFn getAch = (SteamSelfStrPtrFn)Steam.api.fnGetAchievement;
+        if (!getAch(Steam.userStats, apiName, Steam.scratch)) { return false; }
+        return Marshal.ReadByte(Steam.scratch, 0) != 0;
+    }
+
+    // 进度提示（"3/10" 弹窗），不解锁。
+    public static bool IndicateProgress(string apiName, int current, int max) {
+        if (!Steam.active || !Steam.statsReceived || Steam.userStats == 0 || Steam.api.fnIndicateProgress == 0) { return false; }
+        SteamSelfStrUUFn f = (SteamSelfStrUUFn)Steam.api.fnIndicateProgress;
+        return f(Steam.userStats, apiName, (uint)current, (uint)max);
+    }
+
+    // 后台定义的成就 API 名列表（统计拉取后可用）。用于核对映射表。
+    public static List<string> AchievementNames() {
+        List<string> r = new List<string>();
+        if (!Steam.active || !Steam.statsReceived || Steam.userStats == 0) { return r; }
+        if (Steam.api.fnGetNumAchievements == 0 || Steam.api.fnGetAchievementName == 0) { return r; }
+        SteamSelfUIntFn num = (SteamSelfUIntFn)Steam.api.fnGetNumAchievements;
+        SteamSelfIdxPtrFn name = (SteamSelfIdxPtrFn)Steam.api.fnGetAchievementName;
+        uint n = num(Steam.userStats);
+        for (uint i = 0u; i < n; i = i + 1u) {
+            nint s = name(Steam.userStats, i);
+            if (s != 0) { r.Add(Marshal.PtrToStringUtf8(s)); }
+        }
+        return r;
+    }
+
+    // 【仅调试】清除成就。需 Steam.DebugApi = true。
+    public static bool DebugClearAchievement(string apiName) {
+        if (!Steam.DebugApi) { Steam.Note("DebugClearAchievement ignored: Steam.DebugApi is false"); return false; }
+        if (!Steam.active || !Steam.statsReceived || Steam.userStats == 0 || Steam.api.fnClearAchievement == 0) { return false; }
+        SteamSelfStrFn f = (SteamSelfStrFn)Steam.api.fnClearAchievement;
+        bool ok = f(Steam.userStats, apiName);
+        if (ok) { Steam.storeRequested = true; }
+        return ok;
+    }
+
+    // 【仅调试】重置全部统计（achievementsToo=true 时连成就一起）。需 Steam.DebugApi = true。
+    public static bool DebugResetAll(bool achievementsToo) {
+        if (!Steam.DebugApi) { Steam.Note("DebugResetAll ignored: Steam.DebugApi is false"); return false; }
+        if (!Steam.active || Steam.userStats == 0 || Steam.api.fnResetAllStats == 0) { return false; }
+        SteamSelfFlagFn f = (SteamSelfFlagFn)Steam.api.fnResetAllStats;
+        bool ok = f(Steam.userStats, achievementsToo);
+        if (ok) { Steam.storeRequested = true; }
+        return ok;
+    }
+
+    // ---- 统计 ----
+
+    // 设置 int 统计（后台类型须为 INT）。只改本地缓存，下一次 Unlock / StoreStats / Shutdown 时上传。
+    public static bool SetStat(string apiName, int value) {
+        if (!Steam.active || Steam.userStats == 0 || Steam.api.fnSetStatInt == 0) { return false; }
+        if (!Steam.statsReceived) { Steam.QueueStat(apiName, 0, value, 0.0f); return true; }
+        SteamSelfStrIntFn f = (SteamSelfStrIntFn)Steam.api.fnSetStatInt;
+        bool ok = f(Steam.userStats, apiName, value);
+        if (ok) { Steam.statsDirty = true; } else { Steam.Note("SetStatInt32 failed: " + apiName); }
+        return ok;
+    }
+
+    // 设置 float 统计（后台类型须为 FLOAT）。
+    public static bool SetStat(string apiName, float value) {
+        if (!Steam.active || Steam.userStats == 0 || Steam.api.fnSetStatFloat == 0) { return false; }
+        if (!Steam.statsReceived) { Steam.QueueStat(apiName, 1, 0, value); return true; }
+        SteamSelfStrFloatFn f = (SteamSelfStrFloatFn)Steam.api.fnSetStatFloat;
+        bool ok = f(Steam.userStats, apiName, value);
+        if (ok) { Steam.statsDirty = true; } else { Steam.Note("SetStatFloat failed: " + apiName); }
+        return ok;
+    }
+
+    // 读 int 统计；失败返回 fallback。
+    public static int GetStatInt(string apiName, int fallback) {
+        if (!Steam.active || !Steam.statsReceived || Steam.userStats == 0 || Steam.api.fnGetStatInt == 0) { return fallback; }
+        SteamSelfStrPtrFn f = (SteamSelfStrPtrFn)Steam.api.fnGetStatInt;
+        if (!f(Steam.userStats, apiName, Steam.scratch)) { return fallback; }
+        return Marshal.ReadInt32(Steam.scratch, 0);
+    }
+
+    // 读 float 统计；失败返回 fallback。
+    public static float GetStatFloat(string apiName, float fallback) {
+        if (!Steam.active || !Steam.statsReceived || Steam.userStats == 0 || Steam.api.fnGetStatFloat == 0) { return fallback; }
+        SteamSelfStrPtrFn f = (SteamSelfStrPtrFn)Steam.api.fnGetStatFloat;
+        if (!f(Steam.userStats, apiName, Steam.scratch)) { return fallback; }
+        return NativeMemory.AsF32(Marshal.ReadInt32(Steam.scratch, 0));
+    }
+
+    // 请求在下一次 Pump 上传统计（StoreStats）。关卡结束、存档时调用一次即可，不要每帧调。
+    public static void StoreStats() {
+        if (!Steam.active) { return; }
+        Steam.storeRequested = true;
+    }
+
+    static void QueueStat(string name, int kind, int iv, float fv) {
+        for (int i = 0; i < Steam.pendingStatName.Count; i = i + 1) {
+            if (Steam.pendingStatName[i] == name) {
+                Steam.pendingStatKind[i] = kind; Steam.pendingStatInt[i] = iv; Steam.pendingStatFloat[i] = fv;
+                return;
+            }
+        }
+        Steam.pendingStatName.Add(name); Steam.pendingStatKind.Add(kind);
+        Steam.pendingStatInt.Add(iv); Steam.pendingStatFloat.Add(fv);
+    }
+
+    static void FlushPending() {
+        if (Steam.pendingAch.Count == 0 && Steam.pendingStatName.Count == 0) { return; }
+        List<string> ach = new List<string>();
+        for (int i = 0; i < Steam.pendingAch.Count; i = i + 1) { ach.Add(Steam.pendingAch[i]); }
+        Steam.pendingAch.Clear();
+        for (int i = 0; i < ach.Count; i = i + 1) { Steam.Unlock(ach[i]); }
+        int n = Steam.pendingStatName.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            if (Steam.pendingStatKind[i] == 0) { Steam.SetStat(Steam.pendingStatName[i], Steam.pendingStatInt[i]); }
+            else { Steam.SetStat(Steam.pendingStatName[i], Steam.pendingStatFloat[i]); }
+        }
+        Steam.pendingStatName.Clear(); Steam.pendingStatKind.Clear();
+        Steam.pendingStatInt.Clear(); Steam.pendingStatFloat.Clear();
+        Steam.storeRequested = true;
+    }
+
+    static void DoStore() {
+        if (Steam.userStats == 0 || Steam.api.fnStoreStats == 0) { return; }
+        SteamSelfBoolFn st = (SteamSelfBoolFn)Steam.api.fnStoreStats;
+        if (st(Steam.userStats)) {
+            Steam.storeRequested = false;
+            Steam.statsDirty = false;
+        } else {
+            Steam.Note("StoreStats returned false");
+            Steam.storeRequested = false;   // 不在每帧重试；下一次 Unlock/StoreStats 再试
+        }
+    }
+
+    // ---- 杂项 ----
+
+    // Steam 客户端里为本游戏选择的语言（Steam API 语言码，如 "schinese" "english"）；未激活返回 ""。
+    public static string Language {
+        get {
+            if (!Steam.active || Steam.apps == 0 || Steam.api.fnGetGameLanguage == 0) { return ""; }
+            SteamSelfPtrFn f = (SteamSelfPtrFn)Steam.api.fnGetGameLanguage;
+            nint s = f(Steam.apps);
+            if (s == 0) { return ""; }
+            return Marshal.PtrToStringUtf8(s);
+        }
+    }
+
+    // Language 转成 BCP-47 风格区域码（"zh-CN" "en" ...），未激活或未知返回 fallback。
+    public static string Locale(string fallback) {
+        string l = SteamLanguage.ToLocale(Steam.Language);
+        return l == "" ? fallback : l;
+    }
+
+    // 运行于 Steam Deck。
+    public static bool IsSteamDeck {
+        get {
+            if (!Steam.active || Steam.utils == 0 || Steam.api.fnIsOnDeck == 0) { return false; }
+            SteamSelfBoolFn f = (SteamSelfBoolFn)Steam.api.fnIsOnDeck;
+            return f(Steam.utils);
+        }
+    }
+
+    // Overlay 是否能注入本进程（Steam 设置里关了 Overlay 或注入失败时为 false）。
+    // 注意：刚启动的前几帧可能仍为 false，建议在若干帧之后再读。
+    public static bool OverlayEnabled {
+        get {
+            if (!Steam.active || Steam.utils == 0 || Steam.api.fnIsOverlayEnabled == 0) { return false; }
+            SteamSelfBoolFn f = (SteamSelfBoolFn)Steam.api.fnIsOverlayEnabled;
+            return f(Steam.utils);
+        }
+    }
+
+    // Steam 报告的 AppID（未激活返回 0）。
+    public static uint AppId {
+        get {
+            if (!Steam.active || Steam.utils == 0 || Steam.api.fnGetAppId == 0) { return 0u; }
+            SteamSelfUIntFn f = (SteamSelfUIntFn)Steam.api.fnGetAppId;
+            return f(Steam.utils);
+        }
+    }
+
+    // 成就弹窗位置：0 左上 1 右上 2 左下 3 右下（ENotificationPosition）。
+    public static void SetNotificationPosition(int pos) {
+        if (!Steam.active || Steam.utils == 0 || Steam.api.fnSetNotifPos == 0) { return; }
+        SteamSelfSetIntFn f = (SteamSelfSetIntFn)Steam.api.fnSetNotifPos;
+        f(Steam.utils, pos);
+    }
+}

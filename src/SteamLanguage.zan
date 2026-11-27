@@ -1,0 +1,43 @@
+using System;
+
+namespace Steam;
+
+// Steam API 语言码 → 区域码。
+// 依据：Steamworks 文档「Languages Supported on Steam」表中的 API language code 列。
+public class SteamLanguage {
+    // 未知或空返回 ""。
+    public static string ToLocale(string api) {
+        if (api == null || api == "") { return ""; }
+        if (api == "schinese") { return "zh-CN"; }
+        if (api == "tchinese") { return "zh-TW"; }
+        if (api == "english") { return "en"; }
+        if (api == "japanese") { return "ja"; }
+        if (api == "koreana") { return "ko"; }
+        if (api == "french") { return "fr"; }
+        if (api == "german") { return "de"; }
+        if (api == "spanish") { return "es"; }
+        if (api == "latam") { return "es-419"; }
+        if (api == "italian") { return "it"; }
+        if (api == "portuguese") { return "pt"; }
+        if (api == "brazilian") { return "pt-BR"; }
+        if (api == "russian") { return "ru"; }
+        if (api == "ukrainian") { return "uk"; }
+        if (api == "polish") { return "pl"; }
+        if (api == "turkish") { return "tr"; }
+        if (api == "thai") { return "th"; }
+        if (api == "vietnamese") { return "vi"; }
+        if (api == "indonesian") { return "id"; }
+        if (api == "dutch") { return "nl"; }
+        if (api == "swedish") { return "sv"; }
+        if (api == "danish") { return "da"; }
+        if (api == "norwegian") { return "no"; }
+        if (api == "finnish") { return "fi"; }
+        if (api == "czech") { return "cs"; }
+        if (api == "hungarian") { return "hu"; }
+        if (api == "romanian") { return "ro"; }
+        if (api == "greek") { return "el"; }
+        if (api == "bulgarian") { return "bg"; }
+        if (api == "arabic") { return "ar"; }
+        return "";
+    }
+}

@@ -1,0 +1,300 @@
+using System;
+using System.Collections.Generic;
+using Steam;
+
+namespace SteamTests;
+
+public delegate nint FakeTraceFn();
+public delegate void FakeVoidFn();
+public delegate void FakeIntFn(int v);
+public delegate int FakeGetAchFn(string name);
+
+// 每个用例一个进程（run.sh 设置 ZST_CASE 与假库环境变量）。
+public class Program {
+    static int fails = 0;
+    static int checks = 0;
+    static nint fake = 0;
+
+    static void Check(bool ok, string what) {
+        checks = checks + 1;
+        if (!ok) { fails = fails + 1; Console.WriteLine("  FAIL " + what); }
+    }
+
+    static string Trace() {
+        FakeTraceFn f = (FakeTraceFn)Interop.Symbol(fake, "FakeSteam_Trace");
+        return Marshal.PtrToStringUtf8(f());
+    }
+    static void ClearTrace() { FakeVoidFn f = (FakeVoidFn)Interop.Symbol(fake, "FakeSteam_ClearTrace"); f(); }
+    static void Ctl(string name) { FakeVoidFn f = (FakeVoidFn)Interop.Symbol(fake, name); f(); }
+    static void CtlI(string name, int v) { FakeIntFn f = (FakeIntFn)Interop.Symbol(fake, name); f(v); }
+    static int FakeAch(string n) { FakeGetAchFn f = (FakeGetAchFn)Interop.Symbol(fake, "FakeSteam_GetAch"); return f(n); }
+
+    // a 在 trace 中出现于 b 之前（都必须出现）。
+    static bool Before(string t, string a, string b) {
+        int ia = t.IndexOf(a);
+        int ib = t.IndexOf(b);
+        return ia >= 0 && ib >= 0 && ia < ib;
+    }
+
+    // 未激活时所有 API 都安全且返回"未完成"。
+    static void CheckInertApi(string tag) {
+        Steam.Steam.Pump();
+        Check(!Steam.Steam.Active, tag + ": inactive");
+        Check(!Steam.Steam.Unlock("ACH_WIN"), tag + ": Unlock false");
+        Check(!Steam.Steam.IsUnlocked("ACH_WIN"), tag + ": IsUnlocked false");
+        Check(!Steam.Steam.SetStat("games_played", 3), tag + ": SetStat int false");
+        Check(!Steam.Steam.SetStat("best_score", 1.5f), tag + ": SetStat float false");
+        Check(Steam.Steam.GetStatInt("games_played", 42) == 42, tag + ": GetStatInt fallback");
+        Check(Steam.Steam.GetStatFloat("best_score", 2.5f) == 2.5f, tag + ": GetStatFloat fallback");
+        Check(Steam.Steam.Language == "", tag + ": Language empty");
+        Check(Steam.Steam.Locale("en") == "en", tag + ": Locale fallback");
+        Check(!Steam.Steam.OverlayActive, tag + ": overlay off");
+        Check(!Steam.Steam.IsSteamDeck, tag + ": not deck");
+        Check(Steam.Steam.AppId == 0u, tag + ": AppId 0");
+        Check(Steam.Steam.AchievementNames().Count == 0, tag + ": no names");
+        Check(!SteamCloud.Enabled, tag + ": cloud off");
+        Check(!SteamCloud.WriteText("a.txt", "x"), tag + ": cloud write false");
+        Check(SteamCloud.Read("a.txt") == null, tag + ": cloud read null");
+        AchievementMap m = AchievementMap.Sequential("ACH_", 3);
+        Check(!m.Unlock(1), tag + ": map unlock false");
+        Steam.Steam.StoreStats();
+        Steam.Steam.SetNotificationPosition(1);
+        Steam.Steam.Shutdown();
+        Steam.Steam.Shutdown();
+        Check(!Steam.Steam.Active, tag + ": still inactive after shutdown");
+    }
+
+    static void CaseNoLib() {
+        Steam.Steam.LibraryPath = "/nonexistent/dir/" + SteamFlat.DefaultLibraryName();
+        Check(!Steam.Steam.Init(480u), "nolib: Init false");
+        Check(Steam.Steam.Status.StartsWith("steam_api library not found"), "nolib: status " + Steam.Steam.Status);
+        CheckInertApi("nolib");
+    }
+
+    // 不设 LibraryPath：默认搜索（exe 同目录、裸名）在测试机上找不到真库 → 降级。
+    static void CaseDefaultSearch() {
+        Check(!Steam.Steam.Init(480u), "default: Init false");
+        Check(Steam.Steam.Status.IndexOf(SteamFlat.DefaultLibraryName()) >= 0, "default: status names lib: " + Steam.Steam.Status);
+        CheckInertApi("default");
+    }
+
+    static void CaseNoSymbols(string lib) {
+        Steam.Steam.LibraryPath = lib;
+        Check(!Steam.Steam.Init(480u), "nosym: Init false");
+        Check(Steam.Steam.Status.IndexOf("ManualDispatch") >= 0, "nosym: status " + Steam.Steam.Status);
+        CheckInertApi("nosym");
+    }
+
+    static void CaseInitFail(string lib) {
+        Steam.Steam.LibraryPath = lib;
+        fake = Interop.Load(lib);
+        Check(!Steam.Steam.Init(480u), "initfail: Init false");
+        Check(Steam.Steam.Status.IndexOf("fake: init failed code 2") >= 0, "initfail: errmsg surfaced: " + Steam.Steam.Status);
+        string t = Trace();
+        Check(t.IndexOf("MD_Init") < 0, "initfail: no ManualDispatch after failed init");
+        CheckInertApi("initfail");
+        Check(Trace().IndexOf("Shutdown") < 0, "initfail: no SteamAPI_Shutdown when never inited");
+    }
+
+    static void CaseRestart(string lib) {
+        Steam.Steam.LibraryPath = lib;
+        fake = Interop.Load(lib);
+        Check(!Steam.Steam.InitOrRestart(480u), "restart: InitOrRestart false");
+        Check(Steam.Steam.RestartRequested, "restart: RestartRequested");
+        string t = Trace();
+        Check(t.IndexOf("RestartAppIfNecessary(480)") >= 0, "restart: called with appid");
+        Check(t.IndexOf("InitFlat") < 0, "restart: did not init");
+        CheckInertApi("restart");
+    }
+
+    static int overlayEvents = 0;
+    static bool lastOverlay = false;
+
+    static void CaseHappy(string lib) {
+        Steam.Steam.LibraryPath = lib;
+        fake = Interop.Load(lib);
+        Steam.Steam.OnOverlayChanged = (bool on) => { overlayEvents = overlayEvents + 1; lastOverlay = on; };
+        Check(Steam.Steam.InitOrRestart(480u), "happy: init ok (" + Steam.Steam.Status + ")");
+        Check(Steam.Steam.Active, "happy: active");
+        Check(!Steam.Steam.RestartRequested, "happy: no restart");
+        Check(Steam.Steam.UserStatsVersion == "SteamAPI_SteamUserStats_v013", "happy: v013");
+        string t = Trace();
+        Check(Before(t, "RestartAppIfNecessary(480)", "InitFlat"), "happy: restart check before init");
+        Check(Before(t, "InitFlat", "MD_Init"), "happy: ManualDispatch_Init after InitFlat");
+        Check(Before(t, "MD_Init", "GetHSteamPipe"), "happy: pipe after MD_Init");
+        Check(t.IndexOf("RequestCurrentStats") < 0, "happy: v013 does not RequestCurrentStats");
+        Check(Steam.Steam.AppId == 480u, "happy: AppId");
+        Check(Steam.Steam.Language == "schinese", "happy: Language");
+        Check(Steam.Steam.Locale("en") == "zh-CN", "happy: Locale");
+
+        // 统计未到：排队，不触达 SetAchievement
+        ClearTrace();
+        Check(!Steam.Steam.StatsReady, "happy: stats not ready yet");
+        Check(Steam.Steam.Unlock("ACH_WIN"), "happy: early Unlock queued");
+        Check(Steam.Steam.Unlock("ACH_WIN"), "happy: dup Unlock queued");
+        Check(Steam.Steam.SetStat("games_played", 5), "happy: early SetStat queued");
+        Check(Steam.Steam.PendingCount == 2, "happy: pending 2 (dedup), got " + Steam.Steam.PendingCount.ToString());
+        Check(Trace().IndexOf("SetAchievement") < 0, "happy: no SetAchievement before stats");
+        Steam.Steam.Pump();
+        t = Trace();
+        Check(Steam.Steam.StatsReady, "happy: stats ready after pump");
+        Check(Before(t, "MD_RunFrame(7)", "MD_GetNext=1101"), "happy: RunFrame before GetNext");
+        Check(Before(t, "MD_GetNext=1101", "MD_Free"), "happy: Free after GetNext");
+        Check(Before(t, "MD_Free", "SetAchievement(ACH_WIN);"), "happy: replay after callback freed");
+        Check(Before(t, "SetAchievement(ACH_WIN);", "SetStatInt32(games_played,5)"), "happy: stat replay");
+        Check(Before(t, "SetStatInt32(games_played,5)", "StoreStats"), "happy: StoreStats after replay");
+        Check(t.IndexOf("notfreed") < 0 && t.IndexOf("BADSELF") < 0 && t.IndexOf("RunCallbacks!") < 0, "happy: protocol clean: " + t);
+        Check(FakeAch("ACH_WIN") == 1, "happy: ACH_WIN set in fake");
+        Check(Steam.Steam.PendingCount == 0, "happy: pending flushed");
+        Steam.Steam.Pump();   // 派发 1102
+        Check(Steam.Steam.StoredCount == 1 && Steam.Steam.LastStoreResult == 1, "happy: UserStatsStored received");
+
+        // 正常路径
+        ClearTrace();
+        Check(Steam.Steam.Unlock("ACH_3"), "happy: Unlock ACH_3");
+        Check(!Steam.Steam.Unlock("ACH_NOPE"), "happy: unknown achievement false");
+        Check(Trace().IndexOf("StoreStats") < 0, "happy: StoreStats deferred to Pump");
+        Steam.Steam.Pump();
+        Check(Trace().IndexOf("StoreStats") >= 0, "happy: StoreStats on Pump");
+        ClearTrace();
+        Steam.Steam.Pump();
+        Check(Trace().IndexOf("StoreStats") < 0, "happy: no StoreStats when clean");
+        Check(Steam.Steam.IsUnlocked("ACH_3"), "happy: IsUnlocked ACH_3");
+        Check(!Steam.Steam.IsUnlocked("ACH_4"), "happy: !IsUnlocked ACH_4");
+        Check(Steam.Steam.SetStat("games_played", 9), "happy: SetStat int");
+        Check(Steam.Steam.GetStatInt("games_played", -1) == 9, "happy: GetStatInt");
+        Check(Steam.Steam.SetStat("best_score", 123.25f), "happy: SetStat float");
+        Check(Steam.Steam.GetStatFloat("best_score", -1.0f) == 123.25f, "happy: GetStatFloat");
+        Check(!Steam.Steam.SetStat("best_score", 3), "happy: int on float stat false");
+        Check(Steam.Steam.GetStatInt("missing", 77) == 77, "happy: missing stat fallback");
+        ClearTrace();
+        Steam.Steam.Pump();
+        Check(Trace().IndexOf("StoreStats") < 0, "happy: SetStat alone does not store");
+        Steam.Steam.StoreStats();
+        Steam.Steam.Pump();
+        Check(Trace().IndexOf("StoreStats") >= 0, "happy: explicit StoreStats");
+        Check(Steam.Steam.IndicateProgress("ACH_5", 3, 10), "happy: IndicateProgress");
+        Check(Steam.Steam.AchievementNames().Count == 36, "happy: 36 names");
+
+        // 调试 API 受保护
+        Check(!Steam.Steam.DebugClearAchievement("ACH_3"), "happy: debug clear guarded");
+        Check(Steam.Steam.IsUnlocked("ACH_3"), "happy: still unlocked");
+        Steam.Steam.DebugApi = true;
+        Check(Steam.Steam.DebugClearAchievement("ACH_3"), "happy: debug clear ok");
+        Check(!Steam.Steam.IsUnlocked("ACH_3"), "happy: cleared");
+        Steam.Steam.DebugApi = false;
+
+        // Overlay
+        CtlI("FakeSteam_PushOverlay", 1);
+        Steam.Steam.Pump();
+        Check(Steam.Steam.OverlayActive && overlayEvents == 1 && lastOverlay, "happy: overlay on event");
+        CtlI("FakeSteam_PushOverlay", 1);
+        Steam.Steam.Pump();
+        Check(overlayEvents == 1, "happy: no duplicate overlay event");
+        CtlI("FakeSteam_PushOverlay", 0);
+        Steam.Steam.Pump();
+        Check(!Steam.Steam.OverlayActive && overlayEvents == 2 && !lastOverlay, "happy: overlay off event");
+        Check(Steam.Steam.OverlayToggleCount == 2, "happy: toggle count");
+        Check(Steam.Steam.OverlayEnabled, "happy: OverlayEnabled");
+
+        // SteamAPICallCompleted 需要 GetAPICallResult 排空
+        ClearTrace();
+        Ctl("FakeSteam_PushCallCompleted");
+        Steam.Steam.Pump();
+        t = Trace();
+        Check(Before(t, "MD_GetNext=703", "MD_GetAPICallResult(1000,12,1102)"), "happy: call result drained: " + t);
+        Check(Before(t, "MD_GetAPICallResult", "MD_Free"), "happy: call result before Free");
+
+        // 多个回调一帧内排空
+        CtlI("FakeSteam_PushOverlay", 1);
+        CtlI("FakeSteam_PushOverlay", 0);
+        Ctl("FakeSteam_PushShutdown");
+        Steam.Steam.Pump();
+        Check(overlayEvents == 4, "happy: two overlay events in one pump");
+        Check(Steam.Steam.QuitRequested, "happy: QuitRequested");
+
+        // 映射表
+        AchievementMap map = AchievementMap.Sequential("ACH_", 35);
+        Check(map.Count == 35 && map.SteamName(34) == "ACH_34" && map.SteamName(35) == "", "map: sequential");
+        bool[] local = new bool[35];
+        local[0] = true; local[7] = true; local[34] = true;
+        Check(map.SyncFrom(local) == 3, "map: SyncFrom pushed 3");
+        Check(FakeAch("ACH_7") == 1 && FakeAch("ACH_34") == 1 && FakeAch("ACH_8") == 0, "map: fake state");
+        Check(map.Unlock(12) && FakeAch("ACH_12") == 1, "map: Unlock(int)");
+        Check(!map.Unlock(99), "map: unmapped false");
+        Check(map.MissingOnSteam().Count == 0, "map: none missing");
+        AchievementMap pm = AchievementMap.Parse("# comment\nfirst_win = ACH_WIN\nbomb=ACH_BOMB\n\nbad line\n");
+        Check(pm.Count == 2 && pm.SteamName("first_win") == "ACH_WIN" && pm.Errors.Count == 1, "map: parse");
+        List<string> miss = pm.MissingOnSteam();
+        Check(miss.Count == 1 && miss[0] == "ACH_BOMB", "map: MissingOnSteam finds ACH_BOMB");
+        Check(pm.Dump() == "first_win=ACH_WIN\nbomb=ACH_BOMB\n", "map: dump");
+
+        // 云存档 API
+        Check(SteamCloud.Enabled, "cloud: enabled");
+        Check(SteamCloud.WriteText("profile.txt", "金币=99\nlevel=3"), "cloud: write");
+        Check(SteamCloud.Exists("profile.txt"), "cloud: exists");
+        Check(SteamCloud.ReadText("profile.txt") == "金币=99\nlevel=3", "cloud: roundtrip utf8");
+        byte[] empty = new byte[0];
+        Check(SteamCloud.Write("empty.bin", empty), "cloud: write empty");
+        byte[] eb = SteamCloud.Read("empty.bin");
+        Check(eb != null && eb.Length == 0, "cloud: empty file");
+        Check(SteamCloud.Read("nope") == null, "cloud: missing null");
+        Check(SteamCloud.Delete("profile.txt") && !SteamCloud.Exists("profile.txt"), "cloud: delete");
+        CtlI("FakeSteam_SetCloudEnabled", 0);
+        Check(!SteamCloud.Enabled, "cloud: disabled by user");
+
+        // 关闭：脏统计先提交
+        Steam.Steam.SetStat("games_played", 10);
+        ClearTrace();
+        Steam.Steam.Shutdown();
+        t = Trace();
+        Check(Before(t, "StoreStats", "Shutdown"), "happy: store before shutdown: " + t);
+        Check(!Steam.Steam.Active, "happy: inactive after shutdown");
+        ClearTrace();
+        CheckInertApi("after-shutdown");
+        Check(Trace() == "", "after-shutdown: no native calls: " + Trace());
+    }
+
+    static void CaseOldSdk(string lib) {
+        Steam.Steam.LibraryPath = lib;
+        fake = Interop.Load(lib);
+        Check(Steam.Steam.Init(480u), "old: init ok (" + Steam.Steam.Status + ")");
+        Check(Steam.Steam.UserStatsVersion == "SteamAPI_SteamUserStats_v012", "old: v012");
+        string t = Trace();
+        Check(t.IndexOf("RestartAppIfNecessary") < 0, "old: Init() does not restart-check");
+        Check(Before(t, "Init;", "MD_Init"), "old: legacy SteamAPI_Init");
+        Check(Before(t, "UserStats_v012", "RequestCurrentStats"), "old: RequestCurrentStats called");
+        Check(Steam.Steam.Unlock("ACH_1"), "old: queued");
+        Steam.Steam.Pump();
+        Check(FakeAch("ACH_1") == 1, "old: unlocked after stats");
+        Steam.Steam.Shutdown();
+    }
+
+    static void CaseEnvLib(string lib) {
+        fake = Interop.Load(lib);
+        Check(Steam.Steam.Init(480u), "envlib: init via ZAN_STEAM_LIB (" + Steam.Steam.Status + ")");
+        Check(Steam.Steam.Log.Count > 0 && Steam.Steam.Log[0] == "loaded " + lib, "envlib: loaded env path");
+        Steam.Steam.Shutdown();
+        Check(Trace().IndexOf("Shutdown") >= 0, "envlib: SteamAPI_Shutdown called");
+    }
+
+    public static void Main() {
+        string c = Interop.EnvVar("ZST_CASE");
+        string lib = Interop.EnvVar("ZST_LIB");
+        if (c == "nolib") { CaseNoLib(); }
+        else if (c == "default") { CaseDefaultSearch(); }
+        else if (c == "nosym") { CaseNoSymbols(lib); }
+        else if (c == "initfail") { CaseInitFail(lib); }
+        else if (c == "restart") { CaseRestart(lib); }
+        else if (c == "happy") { CaseHappy(lib); }
+        else if (c == "old") { CaseOldSdk(lib); }
+        else if (c == "envlib") { CaseEnvLib(lib); }
+        else { Console.WriteLine("unknown ZST_CASE '" + c + "'"); Environment.Exit(2); }
+        Console.WriteLine(c + ": " + (checks - fails).ToString() + "/" + checks.ToString() + " passed");
+        if (fails > 0) {
+            List<string> log = Steam.Steam.Log;
+            for (int i = 0; i < log.Count; i = i + 1) { Console.WriteLine("  log: " + log[i]); }
+            Environment.Exit(1);
+        }
+    }
+}

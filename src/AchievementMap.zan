@@ -1,0 +1,96 @@
+using System;
+using System.Collections.Generic;
+
+namespace Steam;
+
+// 游戏内成就 ID → Steam 成就 API 名 的映射表。
+//
+// 例（zhafantian 的 35 个 int 成就，API 名 "ACH_0".."ACH_34"）：
+//   AchievementMap map = AchievementMap.Sequential("ACH_", 35);
+//   map.Unlock(7);                      // → Steam.Unlock("ACH_7")
+//   启动后：map.SyncFrom(meta.ach);     // 把本地已得成就补推到 Steam（幂等）
+//
+// 也可以按字符串 ID 手工建表，或从文本加载（每行 "游戏内ID=STEAM_API_NAME"，# 开头为注释）。
+public class AchievementMap {
+    Dictionary<string, string> map = new Dictionary<string, string>();
+    List<string> order = new List<string>();
+
+    // 0..count-1 → prefix + i。
+    public static AchievementMap Sequential(string prefix, int count) {
+        AchievementMap m = new AchievementMap();
+        for (int i = 0; i < count; i = i + 1) { m.Add(i.ToString(), prefix + i.ToString()); }
+        return m;
+    }
+
+    // 解析 "id=API_NAME" 行文本。格式错误的行跳过并计入 Errors。
+    public static AchievementMap Parse(string text) {
+        AchievementMap m = new AchievementMap();
+        List<string> lines = text.Split('\n');
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string line = lines[i].Trim();
+            if (line == "" || line.StartsWith("#")) { continue; }
+            int eq = line.IndexOf('=');
+            if (eq <= 0 || eq == line.Length - 1) { m.Errors.Add("line " + (i + 1).ToString() + ": " + line); continue; }
+            m.Add(line.Substring(0, eq).Trim(), line.Substring(eq + 1).Trim());
+        }
+        return m;
+    }
+
+    public List<string> Errors = new List<string>();
+
+    public void Add(string gameId, string steamApiName) {
+        if (!this.map.ContainsKey(gameId)) { this.order.Add(gameId); }
+        this.map[gameId] = steamApiName;
+    }
+
+    public int Count { get { return this.order.Count; } }
+
+    // 未映射返回 ""。
+    public string SteamName(string gameId) {
+        if (this.map.ContainsKey(gameId)) { return this.map[gameId]; }
+        return "";
+    }
+
+    public string SteamName(int gameId) { return this.SteamName(gameId.ToString()); }
+
+    // 解锁；未映射的 ID 返回 false（并记入 Steam.Log）。Steam 未激活返回 false。
+    public bool Unlock(string gameId) {
+        string n = this.SteamName(gameId);
+        if (n == "") { Steam.Note("AchievementMap: unmapped id " + gameId); return false; }
+        return Steam.Unlock(n);
+    }
+
+    public bool Unlock(int gameId) { return this.Unlock(gameId.ToString()); }
+
+    // 把本地已解锁的成就（下标 = 游戏内 int ID）全部推给 Steam。
+    // 幂等：对已解锁的成就再次 SetAchievement 不会重复弹窗。返回推送个数。
+    public int SyncFrom(bool[] unlocked) {
+        int n = 0;
+        if (unlocked == null) { return 0; }
+        for (int i = 0; i < unlocked.Length; i = i + 1) {
+            if (unlocked[i] && this.Unlock(i)) { n = n + 1; }
+        }
+        return n;
+    }
+
+    // 与 Steam 后台定义比对：返回映射里有、后台没有的 API 名（需要 Steam 激活且统计已拉取）。
+    public List<string> MissingOnSteam() {
+        List<string> defined = Steam.AchievementNames();
+        List<string> r = new List<string>();
+        if (defined.Count == 0) { return r; }
+        for (int i = 0; i < this.order.Count; i = i + 1) {
+            string n = this.map[this.order[i]];
+            if (!defined.Contains(n)) { r.Add(n); }
+        }
+        return r;
+    }
+
+    // 导出成 Steamworks 后台核对用的文本（id=API_NAME 每行一个）。
+    public string Dump() {
+        string s = "";
+        for (int i = 0; i < this.order.Count; i = i + 1) {
+            s = s + this.order[i] + "=" + this.map[this.order[i]] + "\n";
+        }
+        return s;
+    }
+}

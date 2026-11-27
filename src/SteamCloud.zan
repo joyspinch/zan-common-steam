@@ -1,0 +1,79 @@
+using System;
+
+namespace Steam;
+
+// 可选：ISteamRemoteStorage 直接读写（Steam Cloud API 模式）。
+// 首选方案是 Steam Auto-Cloud（零代码，见 docs/STEAMWORKS-SETUP.md）；
+// 两种方式不要对同一个文件混用。只有需要"游戏内自己决定何时同步/冲突"时才用这里。
+// 全部调用在 Steam 未激活时返回失败值，不抛异常。
+// 文件名是云端扁平名（可含 '/'），与本地路径无关；单文件上限 100 MiB（k_unMaxCloudFileChunkSize）。
+public class SteamCloud {
+    static bool Ready(nint fn) {
+        return Steam.Active && Steam.RemoteIface != 0 && fn != 0;
+    }
+
+    // 账户和本游戏都开启了云同步。
+    public static bool Enabled {
+        get {
+            SteamFlat a = Steam.Api;
+            if (a == null || !SteamCloud.Ready(a.fnCloudAccount) || a.fnCloudApp == 0) { return false; }
+            SteamSelfBoolFn acc = (SteamSelfBoolFn)a.fnCloudAccount;
+            SteamSelfBoolFn app = (SteamSelfBoolFn)a.fnCloudApp;
+            return acc(Steam.RemoteIface) && app(Steam.RemoteIface);
+        }
+    }
+
+    public static bool Write(string name, byte[] data) {
+        SteamFlat a = Steam.Api;
+        if (a == null || !SteamCloud.Ready(a.fnFileWrite) || data == null) { return false; }
+        int n = data.Length;
+        nint buf = NativeMemory.Alloc(n > 0 ? n : 1);
+        if (n > 0) { Marshal.Copy(data, 0, buf, n); }
+        SteamFileWriteFn f = (SteamFileWriteFn)a.fnFileWrite;
+        bool ok = f(Steam.RemoteIface, name, buf, n);
+        NativeMemory.Free(buf);
+        return ok;
+    }
+
+    public static bool WriteText(string name, string text) {
+        return SteamCloud.Write(name, System.Text.Encoding.UTF8.GetBytes(text));
+    }
+
+    // 文件不存在或失败返回 null。
+    public static byte[] Read(string name) {
+        SteamFlat a = Steam.Api;
+        if (a == null || !SteamCloud.Ready(a.fnFileRead) || a.fnFileSize == 0 || !SteamCloud.Exists(name)) { return null; }
+        SteamSelfStrRetIntFn sz = (SteamSelfStrRetIntFn)a.fnFileSize;
+        int n = sz(Steam.RemoteIface, name);
+        if (n < 0) { return null; }
+        byte[] r = new byte[n];
+        if (n == 0) { return r; }
+        nint buf = NativeMemory.Alloc(n);
+        SteamFileReadFn f = (SteamFileReadFn)a.fnFileRead;
+        int got = f(Steam.RemoteIface, name, buf, n);
+        if (got != n) { NativeMemory.Free(buf); return null; }
+        Marshal.Copy(buf, r, 0, n);
+        NativeMemory.Free(buf);
+        return r;
+    }
+
+    public static string ReadText(string name) {
+        byte[] b = SteamCloud.Read(name);
+        if (b == null) { return null; }
+        return System.Text.Encoding.UTF8.GetString(b);
+    }
+
+    public static bool Exists(string name) {
+        SteamFlat a = Steam.Api;
+        if (a == null || !SteamCloud.Ready(a.fnFileExists)) { return false; }
+        SteamSelfStrFn f = (SteamSelfStrFn)a.fnFileExists;
+        return f(Steam.RemoteIface, name);
+    }
+
+    public static bool Delete(string name) {
+        SteamFlat a = Steam.Api;
+        if (a == null || !SteamCloud.Ready(a.fnFileDelete)) { return false; }
+        SteamSelfStrFn f = (SteamSelfStrFn)a.fnFileDelete;
+        return f(Steam.RemoteIface, name);
+    }
+}
