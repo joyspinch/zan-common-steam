@@ -3,7 +3,10 @@
 # 用法：tests/run.sh        需要 clang 与 ~/Desktop/zan-lang/build/zanc
 set -euo pipefail
 cd "$(dirname "$0")"
-ZAN_HOME="${ZAN_HOME:-$HOME/Desktop/zan-lang}"
+ZAN_HOME="${ZAN_HOME:-$(cd "$(dirname "$0")" && while [ "$PWD" != "/" ] && [ ! -d "$PWD/zan-lang" ]; do cd ..; done; [ -d "$PWD/zan-lang" ] && echo "$PWD/zan-lang" || echo "$HOME/Desktop/zan-lang")}"
+ZAN_PACKAGES_DIR="${ZAN_PACKAGES_DIR:-$(dirname "$ZAN_HOME")/zan-packages-split}"
+ZAN_PKG_ARGS=()
+[ -d "$ZAN_PACKAGES_DIR" ] && ZAN_PKG_ARGS=(--pkg-dir "$ZAN_PACKAGES_DIR")
 OUT=build
 mkdir -p "$OUT"
 case "$(uname)" in
@@ -16,8 +19,8 @@ clang $CFLAGS -DFAKE_OLD_SDK -o "$OUT/libfake_steam_old.$EXT" fake_steam_api.c
 printf 'int not_steam(void){return 0;}\n' > "$OUT/empty.c"
 clang $CFLAGS -o "$OUT/libempty.$EXT" "$OUT/empty.c"
 
-# 与游戏相同的发行构建参数（--publish --link-mode static），保证测的是发行形态。
-"$ZAN_HOME/build/zanc" zan ../src --auto-stdlib --package-project "$ZAN_HOME" --publish --link-mode static -o "$OUT/steam_tests" 2>&1 \
+# 与游戏相同的发行构建参数（--publish --no-strict-null --link-mode static），保证测的是发行形态。
+"$ZAN_HOME/build/zanc" zan ../src --auto-stdlib --package-project "$ZAN_HOME" "${ZAN_PKG_ARGS[@]}" --publish --no-strict-null --link-mode static -o "$OUT/steam_tests" 2>&1 \
   | grep -v -E "debug info with an invalid version|duplicate libraries|nounwind|^Optimization report|^  (Escape|ARC|DCE|Devirt):|^Published" || true
 test -x "$OUT/steam_tests"
 
